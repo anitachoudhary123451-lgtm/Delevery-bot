@@ -16,9 +16,13 @@ if not BOT_TOKEN:
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
 
-# req_id -> {"user_id": int, "chat_id": int, "query": str, "ts": float}
-PENDING_REQ = {}
+PENDING_REQ = {}         # req_id -> {"user_id": int, "chat_id": int, "query": str, "ts": float}
+REQ_BY_QUERY = {}        # norm_query -> list[req_id]
 REQ_LOCK = threading.Lock()
+
+
+def _norm_q(q: str) -> str:
+    return " ".join((q or "").lower().split())
 
 
 @app.get("/")
@@ -42,6 +46,8 @@ def cmd_start(m):
 def on_demand(m):
     query = m.text.strip()
     req_id = uuid.uuid4().hex[:8]
+    nq = _norm_q(query)
+
     with REQ_LOCK:
         PENDING_REQ[req_id] = {
             "user_id": m.from_user.id,
@@ -49,39 +55,67 @@ def on_demand(m):
             "query": query,
             "ts": time.time(),
         }
+        REQ_BY_QUERY.setdefault(nq, []).append(req_id)
 
-    bot.send_message(
-        PRIVATE_GROUP_ID,
-        f"🆕 <b>REQ#{req_id}</b>\n🎬 <b>{query}</b>\n👤 User: <code>{m.from_user.id}</code>",
-    )
+    # Group mein sirf movie/series ka clean naam — dost ke bot ke trigger ke liye
+    bot.send_message(PRIVATE_GROUP_ID, query)
     bot.reply_to(m, f"✅ Request received (<code>{req_id}</code>). Preparing your files...")
+
+
+@bot.message_handler(commands=["reqs"])
+def cmd_reqs(m):
+    if ADMIN_ID and m.from_user.id != ADMIN_ID:
+        return
+    with REQ_LOCK:
+        items = list(PENDING_REQ.items())[-10:]
+    if not items:
+        bot.reply_to(m, "No pending requests.")
+        return
+    lines = [f"<code>{rid}</code> → <b>{d['query']}</b>" for rid, d in reversed(items)]
+    bot.reply_to(m, "📋 <b>Recent Requests</b>\n" + "\n".join(lines))
 
 
 @bot.message_handler(commands=["deliver"])
 def cmd_deliver(m):
     if ADMIN_ID and m.from_user.id != ADMIN_ID:
         return
-    parts = (m.text or "").split(maxsplit=1)
-    if len(parts) < 2 or not m.reply_to_message:
-        bot.reply_to(m, "Reply to the file/message in group with: <code>/deliver req_id</code>")
+    if not m.reply_to_message:
+        bot.reply_to(m, "Reply to the file/message in group with: <code>/deliver req_id</code> (or <code>/deliver movie name</code>)")
         return
 
-    req_id = parts[1].strip()
+    parts = (m.text or "").split(maxsplit=1)
+    req = None
+    req_id = ""
+
     with REQ_LOCK:
-        req = PENDING_REQ.get(req_id)
+        if len(parts) >= 2:
+            key = parts[1].strip()
+            if key in PENDING_REQ:
+                req_id = key
+                req = PENDING_REQ[key]
+            else:
+                q_ids = REQ_BY_QUERY.get(_norm_q(key)) or []
+                if q_ids:
+                    req_id = q_ids[-1]
+                    req = PENDING_REQ.get(req_id)
+        else:
+            # Fallback: latest pending request
+            if PENDING_REQ:
+                req_id = next(reversed(PENDING_REQ))
+                req = PENDING_REQ[req_id]
+
     if not req:
-        bot.reply_to(m, "❌ Request ID not found or expired.")
+        bot.reply_to(m, "❌ Request not found.")
         return
 
     try:
-        # copy_message keeps group and friend's bot name hidden
         bot.copy_message(
             chat_id=req["chat_id"],
             from_chat_id=m.chat.id,
             message_id=m.reply_to_message.message_id,
             protect_content=True,
         )
-        bot.reply_to(m, f"✅ Delivered <code>{req_id}</code> (source hidden).")
+        bot.reply_to(m, f"✅ Delivered <b>{req['query']}</b> (<code>{req_id}</code>).")
     except Exception as e:
         bot.reply_to(m, f"⚠️ Delivery failed: <code>{e}</code>")
 
